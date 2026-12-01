@@ -180,10 +180,12 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
     getCommand() {
       const m = this.getMove();
       const cmd = { mx: m.x, mz: m.z, fire: this.mouse.left || this.isDown('KeyF'), superPressed: this.wasPressed('KeyE') || this.mouse.rightPressed };
+      if (this.isDown('KeyF') && !this.mouse.left) cmd.autoAim = true; // F = otomatik nişanlı ateş, sol tık = fareyle manuel nişan
       const T = G.Touch;
       if (T && T.enabled) { // dokunmatik: klavye hareketi yoksa çubuk; nişan çubuğu / bırakınca ateş / otomatik nişan
         if (!cmd.mx && !cmd.mz) { cmd.mx = T.move.x; cmd.mz = T.move.z; }
         const ev = T.consume();
+        if (T.autoHold) { cmd.fire = true; cmd.autoAim = true; } // basılı tut: menzildeki düşmana otomatik nişan
         if (T.aim.active) { cmd.ax = T.aim.x; cmd.az = T.aim.z; cmd.aiming = true; }
         if (ev.fire) { cmd.fire = true; if (ev.auto) cmd.autoAim = true; else { cmd.ax = ev.ax; cmd.az = ev.az; cmd.aiming = true; } }
         if (ev.super) { cmd.superPressed = true; if (ev.superAuto) cmd.superAuto = true; else { cmd.sax = ev.sax; cmd.saz = ev.saz; } }
@@ -1032,8 +1034,12 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
           // yön: nişan varsa nişana, yoksa hareket yönüne bak
           let fa = null;
           if (canAct && cmd) {
-            if (cmd.ax || cmd.az) fa = Math.atan2(cmd.ax, cmd.az);
+            if (cmd.fire || cmd.aiming) this.aimT = 0.45;
+            else if (this.aimT > 0) this.aimT -= dt;
+            const aimOn = !this.isPlayer || cmd.fire || cmd.aiming || this.aimT > 0; // oyuncu: ateş/nişan sırasında nişana, aksi halde hareket yönüne bakar
+            if ((cmd.ax || cmd.az) && aimOn) fa = Math.atan2(cmd.ax, cmd.az);
             else if (cmd.mx || cmd.mz) fa = Math.atan2(cmd.mx, cmd.mz);
+            else if ((cmd.ax || cmd.az) && !this.isPlayer) fa = Math.atan2(cmd.ax, cmd.az);
           }
           if (fa !== null) {
             let d = fa - this.facing;
@@ -2060,7 +2066,8 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
 
   const T = G.Touch = {
     enabled: false, stickVector, MoveControl, AimControl,
-    move: { x: 0, z: 0 }, aim: { active: false, x: 0, z: 0 },
+    move: { x: 0, z: 0 }, aim: { active: false, x: 0, z: 0 }, autoHold: false, // autoHold: ateş düğmesi sürüklenmeden basılı = otomatik nişanla sürekli ateş
+   
     ev: { fire: false, auto: false, ax: 0, az: 0, super: false, superAuto: false, sax: 0, saz: 0 },
     // Bu karede biriken olayları verir ve sıfırlar
     consume() {
@@ -2120,9 +2127,9 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
       }, () => { mc.up(); T.move.x = T.move.z = 0; base.style.display = knob.style.display = 'none'; });
       // saldırı
       const knobMove = (kEl, ctl, e) => { const dx = e.clientX - ctl.ox, dy = e.clientY - ctl.oy, l = Math.hypot(dx, dy) || 1, k = Math.min(l, ctl.maxR) / l; kEl.style.transform = 'translate(' + dx * k + 'px,' + dy * k + 'px)'; };
-      bind(atk, 'atk', e => { ac.maxR = 70 * (T.unit || 1); ac.down(e.clientX, e.clientY, performance.now()); atk.classList.add('down'); },
-        e => { ac.move(e.clientX, e.clientY); knobMove(atkKnob, ac, e); const v = ac.vec; T.aim.active = v.mag > 0; T.aim.x = v.x; T.aim.z = v.y; },
-        () => { const r = ac.up(performance.now()); atk.classList.remove('down'); atkKnob.style.transform = ''; T.aim.active = false; if (r.fire) { T.ev.fire = true; T.ev.auto = !!r.auto; T.ev.ax = r.ax || 0; T.ev.az = r.az || 0; } });
+      bind(atk, 'atk', e => { ac.maxR = 70 * (T.unit || 1); ac.down(e.clientX, e.clientY, performance.now()); atk.classList.add('down'); T.autoHold = true; },
+        e => { ac.move(e.clientX, e.clientY); knobMove(atkKnob, ac, e); const v = ac.vec; T.aim.active = v.mag > 0; T.aim.x = v.x; T.aim.z = v.y; T.autoHold = ac.maxMove < ac.tapDist; },
+        () => { const r = ac.up(performance.now()); atk.classList.remove('down'); atkKnob.style.transform = ''; T.aim.active = false; T.autoHold = false; if (r.fire) { T.ev.fire = true; T.ev.auto = !!r.auto; T.ev.ax = r.ax || 0; T.ev.az = r.az || 0; } });
       // süper
       bind(sup, 'sup', e => { sc.maxR = 70 * (T.unit || 1); sc.down(e.clientX, e.clientY, performance.now()); sup.classList.add('down'); },
         e => { sc.move(e.clientX, e.clientY); knobMove(supKnob, sc, e); },
@@ -2921,11 +2928,11 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
 
         // --- Girdi -> komut (klavye/fare/dokunmatik) -> oyuncu. H/K/R tuşları GEÇİCİ test içindir ---
         const In = G.Input, cmd = In.getCommand(), frozen = (!!mode && mode.frozen()) || (!!bounty && bounty.frozen()); // geri sayımda kimse oynayamaz
-        if (In.mouse.active && !cmd.aiming && cmd.ax === undefined && G.Camera.screenToGround(camera, In.mouse.x, In.mouse.y, window.innerWidth, window.innerHeight, aimPt)) {
+        if (In.mouse.active && !cmd.aiming && !cmd.autoAim && cmd.ax === undefined && G.Camera.screenToGround(camera, In.mouse.x, In.mouse.y, window.innerWidth, window.innerHeight, aimPt)) {
           const ax = aimPt.x - me.x, az = aimPt.z - me.z, al = Math.hypot(ax, az);
           if (al > 0.3) { cmd.ax = ax / al; cmd.az = az / al; } // karaktere çok yakınsa nişanı değiştirme
         }
-        if (cmd.fire && cmd.autoAim && cmd.ax === undefined) { const a = combat.autoAim(me, fighters); if (a) { cmd.ax = a.ax; cmd.az = a.az; } } // dokunuşla otomatik nişan
+        if (cmd.fire && cmd.autoAim && cmd.ax === undefined) { const a = combat.autoAim(me, fighters); if (a) { cmd.ax = a.ax; cmd.az = a.az; } else { cmd.ax = Math.sin(me.facing); cmd.az = Math.cos(me.facing); } } // hedef yoksa bakılan yöne ateş // dokunuşla otomatik nişan
         if (frozen) { cmd.mx = cmd.mz = 0; cmd.fire = false; cmd.superPressed = false; }
         me.update(dt, cmd);
         if (cmd.fire) combat.tryFire(me, cmd.ax, cmd.az);
