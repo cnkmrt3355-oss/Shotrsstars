@@ -1941,8 +1941,8 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
   const MODES = [
     { id: 'showdown', name: 'Showdown', desc: '10 savaşçı, son kalan kazanır. Zehir bulutundan kaç!', ready: true },
     { id: 'free', name: 'Serbest Mod', desc: '3 bot, zehir yok, ölünce yeniden doğarsın. Antrenman için.', ready: true },
-    { id: 'gemgrab', name: 'Elmas Kapmaca', ready: false },
-    { id: 'brawlball', name: 'Top Savaşı', ready: false },
+    { id: 'gemgrab', name: 'Elmas Kapmaca', desc: '3v3. Ortada çıkan elmasları topla; 10 elmasla 15 sn dayanan takım kazanır.', ready: true },
+    { id: 'brawlball', name: 'Top Savaşı', desc: '3v3. Topu karakterinle ya da mermilerinle sür; sağdaki kaleye ilk 2 golü at.', ready: true },
     { id: 'heist', name: 'Soygun', ready: false },
     { id: 'bounty', name: 'Ödül Avı', desc: '3v3 takım savaşı, 2 dakika. Öldür, yıldız topla; en çok puanlı takım kazanır.', ready: true },
     { id: 'hotzone', name: 'Sıcak Bölge', ready: false }
@@ -2333,6 +2333,166 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
 })(window.Game = window.Game || {});
 
 </script>
+<script type="text/plain" class="gc" data-f="js/systems/gemgrab.js">
+// AŞAMA 17: Elmas Kapmaca (Gem Grab) — SAF mantık (DOM/THREE yok). Takım: e.team. Ölen yeniden doğar (game.js).
+// Merkezde belli aralıkla elmas çıkar; yürüyerek toplanır; ölen taşıdığı elmasları yere düşürür.
+// Bir takım winGems ya da fazlasını holdTime sn boyunca ELİNDE tutarsa kazanır (sayı altına düşerse sayaç sıfırlanır).
+// Süre dolarsa en çok elması olan kazanır, eşitse berabere.
+(function (G) {
+  const DEFAULTS = { countdown: 3, duration: 180, gemEvery: 5, maxGems: 14, winGems: 10, holdTime: 15, pickupR: 1.3 };
+  G.GemGrab = {
+    DEFAULTS,
+    create(opts) {
+      const cfg = Object.assign({}, DEFAULTS, opts.config || {}), fighters = opts.fighters, rng = opts.rng || Math.random;
+      const free = opts.isFree || ((x, z) => true); // (x,z) yürünebilir mi
+      const m = {
+        kind: 'gemgrab', config: cfg, state: 'countdown', stateT: 0, matchT: 0, gems: [], carried: new Map(), holdT: {}, spawnT: 0, nextId: 1, result: null, _dead: new Map(),
+        onSpawn: null, onPickup: null, onDrop: null, onEnd: null,
+        teams() { return Array.from(new Set(fighters.map(f => f.team))); },
+        frozen() { return m.state !== 'playing'; },
+        timeLeft() { return Math.max(0, cfg.duration - m.matchT); },
+        carriedOf(e) { return m.carried.get(e) || 0; },
+        teamGems(t) { let n = 0; for (const f of fighters) if (f.team === t) n += m.carriedOf(f); return n; },
+        holdLeft(t) { return m.holdT[t] > 0 ? Math.max(0, cfg.holdTime - m.holdT[t]) : null; }, // geri sayım gösterimi
+        nearest(x, z) { let b = null, bd = Infinity; for (const g of m.gems) { const d = Math.hypot(g.x - x, g.z - z); if (d < bd) { bd = d; b = g; } } return b; },
+        _add(x, z) { const g = { id: m.nextId++, x, z, t: 0 }; m.gems.push(g); if (m.onSpawn) m.onSpawn(g); return g; },
+        _spawnCenter() {
+          if (m.gems.length >= cfg.maxGems) return;
+          for (let n = 0; n < 10; n++) { const a = rng() * Math.PI * 2, r = 1 + rng() * 3, x = Math.cos(a) * r, z = Math.sin(a) * r; if (free(x, z)) { m._add(x, z); return; } }
+        },
+        reset() {
+          m.state = 'countdown'; m.stateT = 0; m.matchT = 0; m.spawnT = 0; m.result = null;
+          m.gems.length = 0; m.carried.clear(); m._dead.clear(); m.holdT = {}; m.teams().forEach(t => { m.holdT[t] = 0; });
+        },
+        update(dt) {
+          m.stateT += dt;
+          if (m.state === 'countdown') { if (m.stateT >= cfg.countdown) { m.state = 'playing'; m.stateT = 0; } return; }
+          if (m.state !== 'playing') return;
+          m.matchT += dt; m.spawnT += dt;
+          if (m.spawnT >= cfg.gemEvery) { m.spawnT = 0; m._spawnCenter(); }
+          for (const f of fighters) {
+            const dead = !f.isAlive(), was = m._dead.get(f) || false;
+            if (dead && !was) { // öldü: taşıdığını düşür
+              m._dead.set(f, true); const n = m.carriedOf(f); m.carried.set(f, 0);
+              for (let i = 0; i < n; i++) { const a = rng() * Math.PI * 2, r = 0.6 + rng() * 1.4, x = f.x + Math.cos(a) * r, z = f.z + Math.sin(a) * r; const g = m._add(free(x, z) ? x : f.x, free(x, z) ? z : f.z); if (m.onDrop) m.onDrop(g, f); }
+              continue;
+            }
+            if (!dead && was) m._dead.set(f, false);
+            if (dead) continue;
+            for (let i = m.gems.length - 1; i >= 0; i--) { // toplama
+              const g = m.gems[i];
+              if (Math.hypot(g.x - f.x, g.z - f.z) <= cfg.pickupR) { m.gems.splice(i, 1); m.carried.set(f, m.carriedOf(f) + 1); if (m.onPickup) m.onPickup(g, f); }
+            }
+          }
+          for (const t of m.teams()) { // kazanma sayacı
+            if (m.teamGems(t) >= cfg.winGems) { m.holdT[t] = (m.holdT[t] || 0) + dt; if (m.holdT[t] >= cfg.holdTime) { m.end(t); return; } } else m.holdT[t] = 0;
+          }
+          if (m.matchT >= cfg.duration) m.end(null);
+        },
+        end(winner) {
+          if (m.state === 'ended') return;
+          m.state = 'ended'; m.stateT = 0;
+          const scores = {}; m.teams().forEach(t => { scores[t] = m.teamGems(t); });
+          let win = winner, draw = false;
+          if (win === null || win === undefined) { const ts = m.teams().sort((a, b) => scores[b] - scores[a]); draw = ts.length > 1 && scores[ts[0]] === scores[ts[1]]; win = draw ? null : ts[0]; }
+          m.result = { winnerTeam: win, draw, byHold: winner !== null && winner !== undefined, scores, matchT: m.matchT,
+            ranking: fighters.map(f => ({ e: f, gems: m.carriedOf(f), team: f.team })).sort((a, b) => b.gems - a.gems) };
+          if (m.onEnd) m.onEnd(m.result);
+        }
+      };
+      m.reset(); return m;
+    }
+  };
+})(window.Game = window.Game || {});
+
+</script>
+<script type="text/plain" class="gc" data-f="js/systems/brawlball.js">
+// AŞAMA 17: Top Savaşı (Brawl Ball) — SAF mantık. Takım 0 sağdaki kaleye (x >= goalX), takım 1 soldaki kaleye (x <= -goalX) atar.
+// Top: sürtünmeli fizik; karaktere değince ve mermi isabet edince itilir; duvara/engele çarpınca sekerek yansır.
+// Gol -> kısa duraklama -> herkes doğuş noktasına + top ortaya -> geri sayım. İlk winGoals golü atan ya da süre sonunda çok golü olan kazanır.
+(function (G) {
+  const DEFAULTS = { countdown: 3, kickoff: 2, goalPause: 2.5, duration: 120, winGoals: 2, ballR: 0.7, bodyR: 0.6, goalX: 26, goalHalfZ: 4.5, friction: 1.4, maxSpeed: 24 };
+  G.BrawlBall = {
+    DEFAULTS,
+    create(opts) {
+      const cfg = Object.assign({}, DEFAULTS, opts.config || {}), fighters = opts.fighters, free = opts.isFree || (() => true);
+      const m = {
+        kind: 'brawlball', config: cfg, state: 'countdown', stateT: 0, cd: cfg.countdown, matchT: 0, scores: { 0: 0, 1: 0 }, ball: { x: 0, z: 0, vx: 0, vz: 0 }, lastGoal: null, lastToucher: null, result: null,
+        onGoal: null, onReset: null, onEnd: null,
+        frozen() { return m.state !== 'playing'; },
+        timeLeft() { return Math.max(0, cfg.duration - m.matchT); },
+        attackDir(team) { return team === 0 ? 1 : -1; }, // takımın hücum yönü (x işareti)
+        kick(dx, dz, power) { const l = Math.hypot(dx, dz) || 1, b = m.ball; b.vx += dx / l * power; b.vz += dz / l * power; m._clamp(); },
+        _clamp() { const b = m.ball, s = Math.hypot(b.vx, b.vz); if (s > cfg.maxSpeed) { b.vx *= cfg.maxSpeed / s; b.vz *= cfg.maxSpeed / s; } },
+        reset() { m.state = 'countdown'; m.stateT = 0; m.cd = cfg.countdown; m.matchT = 0; m.scores = { 0: 0, 1: 0 }; m.result = null; m.lastGoal = null; m.lastToucher = null; m._center(); },
+        _center() { const b = m.ball; b.x = b.z = b.vx = b.vz = 0; },
+        // mermi havuzunu ver: topa değen mermi topu iter ve yok olur
+        hitProjectiles(proj) {
+          for (const p of proj.list) {
+            if (!p.alive) continue;
+            if (Math.hypot(p.x - m.ball.x, p.z - m.ball.z) < cfg.ballR + p.radius + 0.1) { m.kick(p.dx, p.dz, 11); m.lastToucher = p.owner || m.lastToucher; proj.kill(p, 'ball'); }
+          }
+        },
+        _physics(dt) {
+          const b = m.ball, steps = Math.max(1, Math.ceil(Math.hypot(b.vx, b.vz) * dt / 0.3)), h = dt / steps;
+          for (let s = 0; s < steps; s++) {
+            let nx = b.x + b.vx * h, nz = b.z + b.vz * h;
+            const inGoalLane = Math.abs(nz) <= cfg.goalHalfZ + 1;
+            if (!free(nx, b.z) && !(inGoalLane && Math.abs(nx) >= cfg.goalX - 1)) { b.vx = -b.vx * 0.7; nx = b.x; }
+            if (!free(b.x, nz) && !(inGoalLane && Math.abs(b.x) >= cfg.goalX - 1)) { b.vz = -b.vz * 0.7; nz = b.z; }
+            b.x = nx; b.z = nz;
+          }
+          const f = Math.exp(-cfg.friction * dt); b.vx *= f; b.vz *= f;
+          if (Math.abs(b.x) > 31) { b.x = Math.sign(b.x) * 31; b.vx = -b.vx * 0.5; } // sınır güvenliği
+          if (Math.abs(b.z) > 31) { b.z = Math.sign(b.z) * 31; b.vz = -b.vz * 0.5; }
+        },
+        _contacts() {
+          const b = m.ball;
+          for (const f of fighters) {
+            if (!f.isAlive()) continue;
+            const dx = b.x - f.x, dz = b.z - f.z, d = Math.hypot(dx, dz), R = cfg.ballR + cfg.bodyR;
+            if (d >= R) continue;
+            const nx = d > 1e-6 ? dx / d : 1, nz = d > 1e-6 ? dz / d : 0, fv = Math.max(0, (f.vx || 0) * nx + (f.vz || 0) * nz), target = 8 + 1.3 * fv, vn = b.vx * nx + b.vz * nz;
+            if (vn < target) { b.vx += nx * (target - vn); b.vz += nz * (target - vn); m._clamp(); }
+            if (free(f.x + nx * R, f.z + nz * R)) { b.x = f.x + nx * R; b.z = f.z + nz * R; } // topu gövdeden çıkar (duvara gömmeden)
+            m.lastToucher = f;
+          }
+        },
+        _score(team) {
+          m.scores[team]++; m.lastGoal = team; m.state = 'goal'; m.stateT = 0;
+          if (m.onGoal) m.onGoal(team, m.lastToucher);
+        },
+        update(dt) {
+          m.stateT += dt;
+          if (m.state === 'countdown') { if (m.stateT >= m.cd) { m.state = 'playing'; m.stateT = 0; } return; }
+          if (m.state === 'ended') return;
+          if (m.state === 'goal') {
+            m._physics(dt);
+            if (m.stateT >= cfg.goalPause) {
+              if (m.scores[m.lastGoal] >= cfg.winGoals) { m.end(); return; }
+              m._center(); m.state = 'countdown'; m.stateT = 0; m.cd = cfg.kickoff; if (m.onReset) m.onReset();
+            }
+            return;
+          }
+          m.matchT += dt; m._contacts(); m._physics(dt);
+          const b = m.ball;
+          if (Math.abs(b.z) <= cfg.goalHalfZ) { if (b.x >= cfg.goalX) { m._score(0); return; } if (b.x <= -cfg.goalX) { m._score(1); return; } }
+          if (m.matchT >= cfg.duration) m.end();
+        },
+        end() {
+          if (m.state === 'ended') return;
+          m.state = 'ended'; m.stateT = 0;
+          const draw = m.scores[0] === m.scores[1];
+          m.result = { winnerTeam: draw ? null : (m.scores[0] > m.scores[1] ? 0 : 1), draw, scores: Object.assign({}, m.scores), matchT: m.matchT };
+          if (m.onEnd) m.onEnd(m.result);
+        }
+      };
+      m.reset(); return m;
+    }
+  };
+})(window.Game = window.Game || {});
+
+</script>
 <script type="text/plain" class="gc" data-f="js/ai/navigation.js">
 // Yol bulma (AŞAMA 10): karo ızgarası üzerinde A*. Saf JS; World nesnesiyle çalışır.
 (function (G) {
@@ -2434,7 +2594,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         noise: 0, noiseT: 0, stuckT: 0, escape: null, escapeT: 0, chkT: 0, chkX: e.x, chkZ: e.z, wantMove: 0
       };
       const ai = {
-        state: 'idle', cmd, params: P, S, zone: opts.zone || null, // zone() -> {cx, cz, r} (zehir bulutu; yoksa null)
+        state: 'idle', cmd, params: P, S, zone: opts.zone || null, goal: opts.goal || null, // goal() -> {x,z}|null: boştayken gidilecek hedef (Elmas Kapmaca) // zone() -> {cx, cz, r} (zehir bulutu; yoksa null)
 
         // --- algı: görüş hattı olan en yakın düşmanı seç ---
         sense(all) {
@@ -2485,6 +2645,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
 
         roam(dt) {
           S.roamT -= dt;
+          const gl = this.goal ? this.goal() : null; if (gl) return this.goTo(gl.x, gl.z, dt);
           const zn = this.zone ? this.zone() : null, safeR = zn ? Math.max(1.5, zn.r - 3) : 0;
           const outside = g => zn && Math.hypot(g.x - zn.cx, g.z - zn.cz) > safeR;
           if (!S.roamGoal || S.roamT <= 0 || Math.hypot(S.roamGoal.x - e.x, S.roamGoal.z - e.z) < 1 || outside(S.roamGoal)) {
@@ -2682,6 +2843,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
           const atk = e.data.attack;
           let dx = ax || 0, dz = az || 0; const l = Math.hypot(dx, dz);
           if (l < 1e-6) { dx = Math.sin(e.facing); dz = Math.cos(e.facing); } else { dx /= l; dz /= l; }
+          e.facing = Math.atan2(dx, dz); if (e.root) e.root.rotation.y = e.facing; // ateş anında karakter hemen nişan yönüne döner (arkaya ateş etme sorunu)
           const n = atk.pellets || 1;
           for (let k = 0; k < n; k++) {
             const a = n === 1 ? 0 : (k / (n - 1) - 0.5) * atk.spread, ca = Math.cos(a), sa = Math.sin(a);
@@ -2767,6 +2929,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
           if (!e.data.super || !e.superReady() || e.anim.state !== 'alive' || pending.has(e)) return false;
           let dx = ax || 0, dz = az || 0; const l = Math.hypot(dx, dz);
           if (l < 1e-6) { dx = Math.sin(e.facing); dz = Math.cos(e.facing); } else { dx /= l; dz /= l; }
+          e.facing = Math.atan2(dx, dz); if (e.root) e.root.rotation.y = e.facing; // süper yönüne hemen dön
           e.superCharge = 0; if (G.Vision) e.revealT = G.Vision.REVEAL_TIME;
           pending.set(e, { dx, dz });
           e.anim.superAttack();
@@ -2834,7 +2997,10 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
       // --- Oyuncu (AŞAMA 6) ---
       // Serbest mod (hata ayıklama): ?mode=free  -> 3 bot, geçici yeniden doğma. Normal oyun: Showdown (AŞAMA 13).
       const bountyOn = opts.mode ? opts.mode === 'bounty' : (typeof location !== 'undefined' && /[?&]mode=bounty/.test(location.search || '')); // AŞAMA 17: Ödül Avı (3v3, serbest modun doğma mantığını kullanır)
-      const free = bountyOn || (opts.mode ? opts.mode === 'free' : (!!G.Config.freePlay || (typeof location !== 'undefined' && /[?&]mode=free/.test(location.search || ''))));
+      const gemOn = opts.mode ? opts.mode === 'gemgrab' : (typeof location !== 'undefined' && /[?&]mode=gemgrab/.test(location.search || '')); // Elmas Kapmaca (Bounty ile aynı 3v3 takım düzeni)
+      const ballOn = opts.mode ? opts.mode === 'brawlball' : (typeof location !== 'undefined' && /[?&]mode=brawlball/.test(location.search || '')); // Top Savaşı
+      const teamOn = bountyOn || gemOn || ballOn;
+      const free = teamOn || (opts.mode ? opts.mode === 'free' : (!!G.Config.freePlay || (typeof location !== 'undefined' && /[?&]mode=free/.test(location.search || ''))));
       let mode = null; // Showdown durum makinesi (serbest modda yok)
       const zoneFn = () => (mode ? mode.zone : null); // botlar zehir bulutunu buradan öğrenir
 
@@ -2861,18 +3027,21 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         { jacket: 0x5a3a2a, hat: 0xffe14d, hatRim: 0xfff9d0, scarf: 0x4fd8ff, pants: 0x2a1f1a }
       ], SKILLS = [0.5, 0.4, 0.55, 0.45, 0.6, 0.35, 0.5, 0.65, 0.45];
       const BASES = G.CharacterData.selectableIds(); // AŞAMA 16: çeşitlilik için botlar farklı karakter tabanlarından türetilir
-      const botCount = bountyOn ? 5 : (free ? 3 : 9), FREE_SPAWNS = bountyOn ? [2, 4, 7, 9, 11] : [3, 5, 6]; // Ödül Avı: ben(0)+2 dost solda, 3 düşman sağda
+      const botCount = teamOn ? 5 : (free ? 3 : 9), FREE_SPAWNS = teamOn ? [2, 4, 7, 9, 11] : [3, 5, 6]; // Ödül Avı: ben(0)+2 dost solda, 3 düşman sağda
       const dummies = [];
       for (let k = 0; k < botCount; k++) {
         G.CharacterData.derive(BASES[k % BASES.length], 'bot' + k, { name: 'Bot ' + (k + 1), colors: PALETTES[k] }); // botlar sırayla seçilebilir karakterlerin değerlerini (silah/can/süper) kullanır, rengi kendi paletleri
         const h = G.CharacterBuilder.build('bot' + k); scene.add(h.root);
         const a = G.AnimationBuilder.create(h, G.CharacterAnimations.humanoid), sn = free ? FREE_SPAWNS[k] : k + 1, s = world.spawnPoint(sn);
-        const d = G.Player.create(world, h, a, { team: bountyOn ? (k < 2 ? 0 : 1) : 2 + k, x: s.x, z: s.z, facing: bountyOn ? (k < 2 ? 0 : Math.PI) : Math.PI }); // her bot kendi takımı (herkes herkese karşı)
-        d.ai = G.EnemyAI.create(d, world, { skill: SKILLS[k], zone: zoneFn });
-        combat.register(d); abilities.register(d); units.push({ e: d, spawn: sn, bar: G.UI.createUnitBar(scene, bountyOn && d.team === 0 ? 0x43d17a : 0xff4d4d) }); dummies.push(d);
+        const d = G.Player.create(world, h, a, { team: teamOn ? (k < 2 ? 0 : 1) : 2 + k, x: s.x, z: s.z, facing: teamOn ? (k < 2 ? 0 : Math.PI) : Math.PI }); // her bot kendi takımı (herkes herkese karşı)
+        d.ai = G.EnemyAI.create(d, world, { skill: SKILLS[k], zone: zoneFn, goal: ballOn ? () => { // Top Savaşı: topun gol yönünün tersindeki noktaya git, hizalanınca topu rakip kaleye sür
+          if (!ball || ball.state !== 'playing') return null; const b = ball.ball, gx = ball.attackDir(d.team) * 28, vx = gx - b.x, vz = -b.z, l = Math.hypot(vx, vz) || 1, bx = b.x - vx / l * 1.8, bz = b.z - vz / l * 1.8;
+          return Math.hypot(bx - d.x, bz - d.z) > 2.4 ? { x: bx, z: bz } : { x: b.x, z: b.z };
+        } : gemOn ? () => (gem && gem.state === 'playing' && gem.teamGems(d.team) < gem.config.winGems ? gem.nearest(d.x, d.z) : null) : null }); // Elmas Kapmaca: boştayken en yakın elmasa
+        combat.register(d); abilities.register(d); units.push({ e: d, spawn: sn, bar: G.UI.createUnitBar(scene, teamOn && d.team === 0 ? 0x43d17a : 0xff4d4d) }); dummies.push(d);
       }
       const fighters = [me].concat(dummies);
-      let bounty = null, restartBounty = function () { }; // Ödül Avı durum makinesi (js/systems/bounty.js)
+      let bounty = null, gem = null, ball = null, tmode = null, restartBounty = function () { }; // Ödül Avı durum makinesi (js/systems/bounty.js)
 
       // --- Showdown (AŞAMA 13): geri sayım, zehir bulutu, eleme, sıralama ---
       const toMenu = () => { if (typeof location !== 'undefined') location.assign(location.pathname); }; // sayfayı menüyle yeniden aç (bellek sızıntısı yok)
@@ -2897,8 +3066,37 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
           feed.push(info.killer ? nameOf(info.killer) + ' → ' + who + ' elendi' : who + ' zehirden elendi', mine);
         };
       }
+      if (gemOn) { // AŞAMA 17: Elmas Kapmaca
+        gem = G.GemGrab.create({ fighters, isFree: (x, z) => !world.blocksMove(world.toI(x), world.toJ(z)) }); tmode = gem;
+        const hintEl2 = document.getElementById('hint'); if (hintEl2) hintEl2.textContent = 'ELMAS KAPMACA 3v3: elmasları topla, 10 elmasla 15 sn dayan | WASD | Fare | Sol tık ateş | E süper | R yeni maç';
+        const gGeo = new THREE.OctahedronGeometry(0.4), gMat = G.Mat.toon(0xb04dff, { emissive: 0x6a1fc0 }), gGroup = new THREE.Group(), gMeshes = new Map(); scene.add(gGroup);
+        gem.syncView = function (sec) { // elmas görselleri: yeni gelen eklenir, toplananlar silinir, hepsi döner/yüzer
+          const seen = new Set();
+          for (const g of gem.gems) {
+            seen.add(g.id); let mm = gMeshes.get(g.id);
+            if (!mm) { mm = new THREE.Mesh(gGeo, gMat); gGroup.add(mm); gMeshes.set(g.id, mm); }
+            mm.position.set(g.x, 0.9 + Math.sin(sec * 3 + g.id) * 0.15, g.z); mm.rotation.y = sec * 2 + g.id;
+          }
+          gMeshes.forEach((mm, id) => { if (!seen.has(id)) { gGroup.remove(mm); gMeshes.delete(id); } });
+        };
+        restartBounty = function () { gem.reset(); units.forEach(u => { const sp2 = world.spawnPoint(u.spawn); u.e.respawn(sp2.x, sp2.z); }); hud.hideResult(); feed.clear(); shown = 'none'; G.Camera.snap(camera, me); };
+        hud = G.UI.createHud(restartBounty, toMenu);
+        gem.onPickup = (g, e) => { if (e === me) feed.push('Elmas topladın (' + gem.carriedOf(me) + ')', true); };
+        gem.onDrop = (g, e) => { if (e === me && gem.carriedOf(me) === 0) feed.push('Elmaslarını düşürdün!', true); };
+      }
+      if (ballOn) { // AŞAMA 17: Top Savaşı
+        ball = G.BrawlBall.create({ fighters, isFree: (x, z) => !world.blocksMove(world.toI(x), world.toJ(z)) }); tmode = ball;
+        const hintEl3 = document.getElementById('hint'); if (hintEl3) hintEl3.textContent = 'TOP SAVAŞI 3v3: topu rakip kaleye sür (sağ kale) | WASD | Fare | Sol tık ateş (topu iter) | E süper | R yeni maç';
+        const bMesh = new THREE.Mesh(new THREE.SphereGeometry(0.7, 16, 12), G.Mat.toon(0xffffff, { emissive: 0x333333 })); bMesh.position.y = 0.7; scene.add(bMesh);
+        [[28, 0x43d17a], [-28, 0xff4d4d]].forEach(g => { const gm = new THREE.Mesh(new THREE.BoxGeometry(4, 0.08, 9), G.Mat.basic(g[1])); gm.position.set(g[0], 0.06, 0); scene.add(gm); });
+        ball.syncView = function () { bMesh.position.set(ball.ball.x, 0.7, ball.ball.z); bMesh.rotation.x += ball.ball.vz * 0.05; bMesh.rotation.z -= ball.ball.vx * 0.05; };
+        restartBounty = function () { ball.reset(); units.forEach(u => { const sp2 = world.spawnPoint(u.spawn); u.e.respawn(sp2.x, sp2.z); }); hud.hideResult(); feed.clear(); shown = 'none'; G.Camera.snap(camera, me); };
+        hud = G.UI.createHud(restartBounty, toMenu);
+        ball.onReset = function () { units.forEach(u => { const sp2 = world.spawnPoint(u.spawn); u.e.respawn(sp2.x, sp2.z); }); G.Camera.snap(camera, me); };
+        ball.onGoal = (t, who) => feed.push((t === me.team ? 'GOL! ' : 'Gol yedin. ') + (who ? nameOf(who) : ''), t === me.team);
+      }
       if (bountyOn) {
-        bounty = G.Bounty.create({ fighters });
+        bounty = G.Bounty.create({ fighters }); tmode = bounty;
         const hintEl = document.getElementById('hint'); if (hintEl) hintEl.textContent = 'ÖDÜL AVI 3v3: rakipleri öldür, yıldız topla | WASD | Fare | Sol tık ateş | E süper | R yeni maç';
         restartBounty = function () { // yeni maç: herkes kendi doğuş noktasında, skorlar sıfır
           bounty.reset(); units.forEach(u => { const sp2 = world.spawnPoint(u.spawn); u.e.respawn(sp2.x, sp2.z); }); hud.hideResult(); feed.clear(); shown = 'none'; G.Camera.snap(camera, me);
@@ -2927,7 +3125,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         last = now;
 
         // --- Girdi -> komut (klavye/fare/dokunmatik) -> oyuncu. H/K/R tuşları GEÇİCİ test içindir ---
-        const In = G.Input, cmd = In.getCommand(), frozen = (!!mode && mode.frozen()) || (!!bounty && bounty.frozen()); // geri sayımda kimse oynayamaz
+        const In = G.Input, cmd = In.getCommand(), frozen = (!!mode && mode.frozen()) || (!!tmode && tmode.frozen()); // geri sayımda kimse oynayamaz
         if (In.mouse.active && !cmd.aiming && !cmd.autoAim && cmd.ax === undefined && G.Camera.screenToGround(camera, In.mouse.x, In.mouse.y, window.innerWidth, window.innerHeight, aimPt)) {
           const ax = aimPt.x - me.x, az = aimPt.z - me.z, al = Math.hypot(ax, az);
           if (al > 0.3) { cmd.ax = ax / al; cmd.az = az / al; } // karaktere çok yakınsa nişanı değiştirme
@@ -2940,6 +3138,33 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         const atk = me.data.attack, showAim = anim.canAct() && (cmd.ax || cmd.az) && (!G.Touch.enabled || cmd.aiming);
         aimLine.update(me.x, me.z, cmd.ax || 0, cmd.az || 0, atk.range, !!showAim, cmd.fire ? 0xffd43b : atk.color);
         dummies.forEach(d => { const c = frozen ? IDLE : d.ai.think(dt, fighters); d.update(dt, c); if (c.superPressed) abilities.tryUse(d, c.ax, c.az); if (c.fire) combat.tryFire(d, c.ax, c.az); });
+        if (ball) { // Top Savaşı: top fiziği, skor, sonuç
+          ball.update(dt); ball.hitProjectiles(combat.proj); ball.syncView();
+          const sc = ball.scores, left = Math.ceil(ball.timeLeft()), tmB = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+          hud.setTop('Takımın: ' + sc[me.team] + '  -  Rakip: ' + sc[1 - me.team] + '  |  ' + tmB + '  |  ilk ' + ball.config.winGoals + ' gol');
+          if (ball.state === 'countdown') hud.setMsg(String(Math.max(1, Math.ceil(ball.cd - ball.stateT))), true);
+          else if (ball.state === 'goal') hud.setMsg(ball.lastGoal === me.team ? 'GOL!' : 'Gol yedin!', true);
+          else hud.setMsg(ball.state === 'playing' && ball.stateT < 1.2 && ball.matchT < 2 ? 'BAŞLA!' : '', false);
+          if (ball.state === 'ended' && ball.stateT > 1.2 && shown !== 'final') {
+            const R = ball.result;
+            hud.showResult({ title: R.draw ? 'Berabere' : (R.winnerTeam === me.team ? 'ZAFER!' : 'Yenildin'), sub: 'Skor: ' + R.scores[me.team] + ' - ' + R.scores[1 - me.team], rows: [] }); shown = 'final';
+          }
+        }
+        if (gem) { // Elmas Kapmaca: skor, tutma sayacı, sonuç
+          gem.update(dt); gem.syncView(now / 1000);
+          const wn = gem.config.winGems, left = Math.ceil(gem.timeLeft()), tmS = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+          hud.setTop('Takımın: ' + gem.teamGems(me.team) + '/' + wn + '  |  Rakip: ' + gem.teamGems(1 - me.team) + '/' + wn + '  |  💎 ' + gem.carriedOf(me) + '  |  ' + tmS);
+          const hm = gem.holdLeft(me.team), ho = gem.holdLeft(1 - me.team);
+          if (gem.state === 'countdown') hud.setMsg(String(Math.max(1, Math.ceil(gem.config.countdown - gem.stateT))), true);
+          else if (gem.state === 'playing' && hm !== null) hud.setMsg('Elmasları koru! ' + Math.ceil(hm), false);
+          else if (gem.state === 'playing' && ho !== null) hud.setMsg('Rakibi durdur! ' + Math.ceil(ho), false);
+          else hud.setMsg(gem.state === 'playing' && gem.stateT < 1.2 ? 'BAŞLA!' : '', false);
+          if (gem.state === 'ended' && gem.stateT > 1.2 && shown !== 'final') {
+            const R = gem.result;
+            hud.showResult({ title: R.draw ? 'Berabere' : (R.winnerTeam === me.team ? 'ZAFER!' : 'Yenildin'), sub: 'Elmas: ' + (R.scores[me.team] || 0) + ' - ' + (R.scores[1 - me.team] || 0) + (R.byHold ? '  |  15 sn tutuldu' : '  |  Süre doldu'),
+              rows: R.ranking.map((r, i) => ({ name: nameOf(r.e) + (r.team === me.team ? ' (takım)' : ''), place: i + 1, kills: 0, me: r.e === me })) }); shown = 'final';
+          }
+        }
         if (bounty) { // Ödül Avı: skor, süre, geri sayım, sonuç
           bounty.update(dt);
           const sc = bounty.scores, left = Math.ceil(bounty.timeLeft()), tm = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
@@ -2955,7 +3180,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         if (mode) mode.update(dt); // zehir hasarı, eleme, sıralama, bitiş
         const meDead = !!mode && !me.isAlive();
         units.forEach(u => {
-          if (!mode && !(bounty && bounty.state === 'ended') && !u.e.isAlive() && u.e.deadTime > 3) { const s = world.spawnPoint(u.spawn); u.e.respawn(s.x, s.z); if (u.e === me) G.Camera.snap(camera, me); } // serbest mod: GEÇİCİ yeniden doğma
+          if (!mode && !(tmode && tmode.state === 'ended') && !u.e.isAlive() && u.e.deadTime > 3) { const s = world.spawnPoint(u.spawn); u.e.respawn(s.x, s.z); if (u.e === me) G.Camera.snap(camera, me); } // serbest mod: GEÇİCİ yeniden doğma
           const vis = u.e === me || meDead || G.Vision.canSee(me, u.e);   // çalıdaki düşman görünmez (ölünce izleyici: hepsi görünür)
           u.e.root.visible = vis && !(mode && !u.e.isAlive() && u.e.deadTime > 2.5); // elenenin cesedi 2.5 sn sonra kaybolur
           u.bar.update(u.e, vis);
@@ -2982,7 +3207,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         }
         if (In.wasPressed('KeyH')) me.takeDamage(500);
         if (In.wasPressed('KeyK')) me.takeDamage(1e9);
-        if (In.wasPressed('KeyR')) { if (mode) { if (mode.state === 'ended' || !me.isAlive()) restart(); } else if (bounty && bounty.state === 'ended') { restartBounty(); } else if (!me.isAlive()) me.deadTime = 99; } // R: yeni maç (serbest modda hemen doğ)
+        if (In.wasPressed('KeyR')) { if (mode) { if (mode.state === 'ended' || !me.isAlive()) restart(); } else if (tmode && tmode.state === 'ended') { restartBounty(); } else if (!me.isAlive()) me.deadTime = 99; } // R: yeni maç (serbest modda hemen doğ)
         if (cmd.superPressed) { // süper: dokunmatik sürükleme yönü > otomatik nişan > fare/nişan yönü > bakılan yön
           let sx = cmd.sax, sz = cmd.saz;
           if (sx === undefined && cmd.superAuto) { const a = combat.autoAim(me, fighters); if (a) { sx = a.ax; sz = a.az; } }
@@ -2991,7 +3216,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
         }
         G.Touch.setSuper(me.superCharge / me.superNeed);
         phud.update(me); feed.update(dt); // AŞAMA 15 HUD
-        mini.update(dt, me, units.slice(1).filter(u => !bountyOn || u.e.team !== me.team).map(u => ({ e: u.e, visible: meDead || G.Vision.canSee(me, u.e) })), mode ? mode.zone : null);
+        mini.update(dt, me, units.slice(1).filter(u => !teamOn || u.e.team !== me.team).map(u => ({ e: u.e, visible: meDead || G.Vision.canSee(me, u.e) })), mode ? mode.zone : null);
         const camT = meDead ? (mode.aliveList()[0] || me) : me; // elenince hayattaki birini izle
         view.lowerBushes(camT.x, camT.z, 2.6);
         G.Effects.update(dt);
@@ -3011,7 +3236,7 @@ body.touch #feed { top: calc(158px + env(safe-area-inset-top)); }
           }
         }
       }
-      G.Game.debug = { phud, feed, mini, heroId, toMenu, me, world, combat, abilities, dummies, camera, scene, mode, hud, restart, free, bounty }; // testler ve hata ayıklama için
+      G.Game.debug = { phud, feed, mini, heroId, toMenu, me, world, combat, abilities, dummies, camera, scene, mode, hud, restart, free, bounty, gem, ball }; // testler ve hata ayıklama için
       requestAnimationFrame(loop);
       document.getElementById('loading').classList.add('hidden');
     }
